@@ -1,3 +1,4 @@
+
 # Plain Python version exported from 02_deep_learning.ipynb
 # Original code cells are kept unchanged; notebook text and declaration text are excluded.
 
@@ -22,7 +23,7 @@ random.seed(SEED); np.random.seed(SEED)
 os.makedirs("figures_dl", exist_ok=True)
 ACT = {1: "walking", 2: "upstairs", 3: "downstairs", 4: "sitting", 5: "standing", 6: "laying"}
 ACT_ID = {v: k for k, v in ACT.items()}
-ALIAS = {"lying": "laying", "walk": "walking", "sit": "sitting", "stand": "standing"}
+ALIAS = {"lying": "laying", "walk": "walking", "sit": "sitting", "stand": "standing", "walikng": "walking"}
 
 # 1. Public dataset (UCI HAR, raw signals)
 def find_uci_root():
@@ -54,13 +55,18 @@ def read_csv_axes(path):
     if tcol is None or None in axcols:
         raise ValueError(f"{os.path.basename(path)}: no time/x/y/z columns found. Columns: {list(df.columns)}")
     d = df[[tcol] + axcols].apply(pd.to_numeric, errors="coerce").dropna()
+    if d.empty:
+        raise ValueError(f"{os.path.basename(path)}: no valid numeric sensor data found.")
     t = d[tcol].values.astype(float)
     return (t / 1e9 if t.max() > 1e8 else t), d[axcols].values.astype(float)
 
 def clean_signal(t, a):
     o = np.argsort(t); t, a = t[o], a[o]
     ok = np.append(True, np.diff(t) > 0)
-    dup = int((~ok).sum()); t, a = t[ok], a[ok]; t = t - t[0]
+    dup = int((~ok).sum()); t, a = t[ok], a[ok]
+    if len(t) < 2:
+        return None, dup
+    t = t - t[0]
     if np.median(np.linalg.norm(a, axis=1)) > 3:          # m/s^2 -> g
         a = a / 9.81
     grid = np.arange(TRIM_S, t[-1] - TRIM_S, 1 / FS)
@@ -73,21 +79,30 @@ def clean_signal(t, a):
 
 G, gy, gp, grec = [], [], [], []
 dups = 0
-for ri, path in enumerate(sorted(glob.glob(f"{GROUP_DIR}/*.csv"))):
+for ri, path in enumerate(sorted(glob.glob(f"{GROUP_DIR}/**/*.csv", recursive=True))):
     name = os.path.splitext(os.path.basename(path))[0].lower()
-    if "meta" in name:                       # skip the app's meta-device / meta-time files
+    if "meta" in name:
         continue
-    name = name.replace("_-_raw_data", "")   # m1_walking_-_Raw_Data  ->  m1_walking
+    if name == "raw data":
+        name = os.path.basename(os.path.dirname(path)).lower()
+    else:
+        name = name.replace("_-_raw_data", "")
     if "_" not in name:
-        print("skipped (use person_activity.csv):", name); continue
+        print("skipped (use person_activity format):", name); continue
     person, act = name.split("_", 1); act = ALIAS.get(act, act)
     if act not in ACT_ID:
         print("skipped (unknown activity):", name); continue
-    s, d = clean_signal(*read_csv_axes(path)); dups += d
+    try:
+        s, d = clean_signal(*read_csv_axes(path)); dups += d
+    except Exception as e:
+        print("skipped (CSV error):", path, e); continue
     if s is None:
         print("skipped (too short):", name); continue
     w = np.stack([s[i:i + WIN] for i in range(0, len(s) - WIN + 1, STEP)])
     G.append(w); gy += [ACT_ID[act]] * len(w); gp += [person] * len(w); grec += [ri] * len(w)
+
+if not G:
+    raise FileNotFoundError(f"No valid recording CSV files found in {GROUP_DIR}. Check the folder names and CSV locations.")
 
 G = np.concatenate(G).astype(np.float32); gy = np.array(gy); gp = np.array(gp); grec = np.array(grec)
 people = sorted(set(gp))
@@ -105,7 +120,7 @@ U_all, uy_all = np.concatenate([U_tr, U_te]), np.concatenate([uy_tr, uy_te])
 import tensorflow as tf
 from tensorflow.keras import layers, models, callbacks
 tf.keras.utils.set_random_seed(SEED)
-curves, preds, log = {}, {}, []
+curves, preds, results = {}, {}, []
 
 def net(kind, n):
     m = models.Sequential([layers.Input((WIN, 3))])
@@ -133,37 +148,36 @@ def deep_fit_predict(kind, Xtr, ytr, Xte, tag):
 def run(study, Xtr, ytr, Xte, yte, test_on):
     for kind in ("CNN", "GRU"):
         p = deep_fit_predict(kind, Xtr, ytr, Xte, study)
-        log.append(dict(study=study, features="raw windows", model=kind, test_on=test_on,
-                        accuracy=accuracy_score(yte, p), macro_F1=f1_score(yte, p, average="macro")))
+        results.append(dict(study=study, model=kind, accuracy=accuracy_score(yte, p), macro_F1=f1_score(yte, p, average="macro")))
         preds[(study, kind)] = (yte, p)
     print(study, "done")
 
 # 5. Study 0: public to public (sanity check)
 run("S0 public to public", U_tr, uy_tr, U_te, uy_te, "UCI test people")
-D = pd.DataFrame(log)
-display(D.round(3)[["study", "model", "accuracy", "macro_F1"]])
+D = pd.DataFrame(results)
+print(D.round(3)[["study", "model", "accuracy", "macro_F1"]].to_string(index=False))
 
 # 6. Study 1: does it travel? (public to our recordings)
 run("S1 public to ours", U_all, uy_all, G, gy, "our recordings")
-D = pd.DataFrame(log)
-display(D[D.study == "S1 public to ours"].round(3)[["study", "model", "accuracy", "macro_F1"]])
+D = pd.DataFrame(results)
+print(D[D.study == "S1 public to ours"].round(3)[["study", "model", "accuracy", "macro_F1"]].to_string(index=False))
 
 # 7. Compare with the classical models (notebook 1)
-D = pd.DataFrame(log); D.to_csv("results_deep.csv", index=False)
+D = pd.DataFrame(results); D.to_csv("results_deep.csv", index=False)
 if os.path.exists("results_all.csv"):
     ml = pd.read_csv("results_all.csv"); ml = ml[ml.features != "raw windows"]
     best = ml.loc[ml.groupby("study").accuracy.idxmax()]
     best = best.assign(model=best.model + " (" + best.features + ")")[["study", "model", "accuracy", "macro_F1"]]
     both = pd.concat([best.assign(family="best classical"), D[["study", "model", "accuracy", "macro_F1"]].assign(family="deep")])
-    display(both.pivot_table(index="family", columns="study", values="accuracy", aggfunc="max").round(3))
-    display(both.round(3).sort_values(["study", "family"]))
+    print(both.pivot_table(index="family", columns="study", values="accuracy", aggfunc="max").round(3).to_string())
+    print(both.round(3).sort_values(["study", "family"]).to_string(index=False))
 else:
     print("results_all.csv not found: run 01_machine_learning.ipynb first (same folder) for the comparison.")
 
 # 8. Charts and evidence for the slides
 t = D.pivot_table(index="model", columns="study", values="accuracy")
 ax = t.plot(kind="bar", figsize=(6, 4)); ax.set_ylim(0, 1.05); ax.set_ylabel("accuracy"); ax.set_title("Deep learning: public vs our recordings")
-plt.xticks(rotation=0); plt.tight_layout(); plt.savefig("figures_dl/deep_accuracy.png", dpi=200); plt.show()
+plt.xticks(rotation=0); plt.tight_layout(); plt.savefig("figures_dl/deep_accuracy.png", dpi=200); plt.close()
 
 fig, axs = plt.subplots(1, 2, figsize=(11, 4.6))
 for ax, kind in zip(axs, ("CNN", "GRU")):
@@ -171,12 +185,12 @@ for ax, kind in zip(axs, ("CNN", "GRU")):
     ConfusionMatrixDisplay.from_predictions(y, p, labels=ACTS, display_labels=NAMES, normalize="true",
                                             values_format=".2f", cmap="Blues", ax=ax, xticks_rotation=45, colorbar=False)
     ax.set_title(f"S1 {kind} on our recordings")
-plt.tight_layout(); plt.savefig("figures_dl/cm_S1_deep.png", dpi=200); plt.show()
+plt.tight_layout(); plt.savefig("figures_dl/cm_S1_deep.png", dpi=200); plt.close()
 
 keys = [k for k in curves if k.startswith("S0")]
 fig, axs = plt.subplots(1, len(keys), figsize=(5 * len(keys), 3.6), squeeze=False)
 for ax, k in zip(axs[0], keys):
     ax.plot(curves[k][0], label="training loss"); ax.plot(curves[k][1], label="validation loss")
     ax.set_title(k); ax.set_xlabel("epoch"); ax.legend()
-plt.tight_layout(); plt.savefig("figures_dl/training_curves.png", dpi=200); plt.show()
+plt.tight_layout(); plt.savefig("figures_dl/training_curves.png", dpi=200); plt.close()
 print("Saved: results_deep.csv, figures_dl/")
